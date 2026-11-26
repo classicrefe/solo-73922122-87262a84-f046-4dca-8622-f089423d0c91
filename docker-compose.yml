@@ -1,0 +1,31 @@
+services:
+  makeup-api:
+    build: .
+    image: makeup-quiz-api:1.0.0
+    container_name: makeup-quiz-api
+    ports:
+      # 宿主机 8000 -> 容器 8000；启动后浏览器打开 http://localhost:8000/docs
+      - "8000:8000"
+    environment:
+      # 容器内 SQLite 文件放在挂载卷 /data，容器重启 / 重建数据都不丢
+      MAKEUP_DB_PATH: /data/makeup.db
+      # 首次启动写入示例班 S001~S004 与补题 v1，方便直接在 /docs 演示；
+      # 正式使用可改为 "0" 或删掉这一行
+      MAKEUP_SEED_DEMO: "1"
+    volumes:
+      - makeup-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request,sys; d=json.load(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)); sys.exit(0 if d.get('status')=='ok' else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  makeup-data:
+    name: makeup-quiz-data

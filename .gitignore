@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# SQLite 运行时数据（容器内使用命名卷，不提交数据库文件）
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 临时文件
+*.log
