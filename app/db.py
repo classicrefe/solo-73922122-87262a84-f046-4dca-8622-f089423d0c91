@@ -121,8 +121,15 @@ def init_db(db_path: Path | str | None = None) -> None:
 
 
 def get_conn() -> Iterator[sqlite3.Connection]:
-    """FastAPI 依赖：每请求一个连接。"""
-    conn = sqlite3.connect(str(DB_PATH), timeout=15)
+    """FastAPI 依赖：每请求一个连接。
+
+    ``check_same_thread=False`` 是必要的：FastAPI/AnyIO 可能在不同的
+    线程池工作线程中分别执行同步生成器依赖的进入、端点函数与清理退出；
+    本连接始终只属于这一个请求，三个阶段被事件循环严格串行、不会并发
+    使用，因此关闭 SQLite 的线程亲和检查是安全的。SQLite 自身的写锁
+    （配合 ``busy_timeout``）负责跨请求/跨线程的写串行化。
+    """
+    conn = sqlite3.connect(str(DB_PATH), timeout=15, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=15000")

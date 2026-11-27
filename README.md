@@ -156,6 +156,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | 按当次发出顺序判分，重启也一样 | 打乱后的选项 id 顺序存入 `claims.order_json`；交答时用它把字母映射回选项 id 再比对正确项。顺序在 SQLite，不在内存 |
 | 每人每版只记截止前首份有效答案 | `answers` 上 `UNIQUE(version_id, student_id)` 兜底；仅“领题号有效 + 字母在当次范围内 + 未超截止”的提交才 INSERT；并发冲突也会转成 `ALREADY_SUBMITTED` |
 | 新版生效后退回旧版提交 | 交答时校验该领题号的 `version_id` 是否仍是该 slot 的现版，否则 `409 VERSION_SUPERSEDED` |
+| 换版与交答竞争时不漏退、不误收 | 交答的最终落库是一条带 `WHERE` 守卫的原子 `INSERT ... SELECT`：同语句内校验“该版本仍是现版 + 未过截止 + 本生本版无答案”。SQLite 单语句在写锁内原子求值，新版先提交则守卫失败、插入 0 行并返回 `409 VERSION_SUPERSEDED`（不新增记录）；旧答先落库则属换题前收下，正常留档。发版用 `BEGIN IMMEDIATE` 串行化版本号 |
+| 全班/个人查分不串版、同一时刻判截止 | 整份查分在同一个 `BEGIN DEFERRED` 只读快照事务内完成（原分/现版/作答/旧答同源），且全程只取一次 `utcnow()` 透传给每个学生；WAL 下读不阻塞，查分期间换题/交答/录原分照常落库 |
+| 高并发下连接不跨线程报错 | `get_conn()` 使用 `check_same_thread=False`（每请求独占连接、阶段串行，无并发共用），适配 FastAPI/AnyIO 在线程池不同工作线程执行依赖进入/端点/清理 |
 | 已收旧答留档 | 换版不 UPDATE/DELETE 任何 `answers`；老师 `GET /api/teacher/answers`、师生档案接口均可查，退回响应也带回 `archived_answer` |
 | 换题写入量与学生人数无关 | 换题只有一条 `INSERT INTO makeup_versions`（现版由最大版本号得出，无需批量改学生行）。E2E 用 46 名学生实测换版前后全表行数：仅 `makeup_versions +1` |
 | 查分保留其余题原分 | 非补题位直接取 `original_scores.score` 并计入 `other_questions_score`；补题位原分仅留痕、不重复计入 |
@@ -200,6 +203,30 @@ python scripts/run_e2e.py
 > `tests/support_app.py`（仅在 `MAKEUP_E2E_SHUTDOWN=1` 时多一个隐藏自退出钩子，
 > 不进 `/docs`、不属于 `app.main:app` 生产入口）用“进程自退出”完成真实重启。
 
+### 并发修复专项自测（37 项）
+
+```bash
+python3 scripts/run_concurrency_checks.py
+```
+
+该脚本分两部分：
+
+- **A. 确定性 service 层交错**：用连接钩子精确制造“旧答的 `INSERT` 执行前一刻
+  另一连接先把新版提交落库”（断言 `409 VERSION_SUPERSEDED` 且 `answers` 0 新增，
+  且注入期间不持写锁、发版不被阻塞）、“旧答先持锁未提交时换版事务被阻塞、提交后
+  换版才完成”（断言旧答 201 留档、新版随后正常）、
+  “全班查分处理到一半时换版并改原分”（断言整份结果仍是同一快照、看不到中途提交）、
+  全班/个人查分 `utcnow()` 均只调用 1 次、注入逐人延迟让墙钟跨过截止后整份结果
+  仍统一为 `pending_makeup`、长快照期间另一连接换版可立即提交（WAL 不互阻）。
+- **B. 真实 uvicorn + 临时 SQLite 的 HTTP 压测**：5 轮“12 人旧版交答 vs 老师同时
+  发新版”屏障混战（60 次交答全部为 `201` 或 `409/VERSION_SUPERSEDED`，且响应与
+  落库逐人严格一致、无 5xx）；30+ 人全班查分每 0.12s 一轮连续打过截止点（每份结果
+  要么整班待补、要么整班计零，summary 与逐行一致，并确实观察到截止前/后两种结果）；
+  6 个读线程 + 换版/录原分线程并发 5s（无串版、无 `database is locked`、无 Traceback）。
+
+最近一次实测：原有 **52 项 E2E 全部通过**，并发专项 **37 项全部通过**（并连续多轮稳定）；
+另用 `fastapi.testclient.TestClient` 20 线程屏障混战 + 30 并发查分验证通过。
+
 ---
 
 ## 六、目录结构
@@ -214,7 +241,8 @@ python scripts/run_e2e.py
 │   ├── seed.py        # MAKEUP_SEED_DEMO=1 的示例班
 │   └── config.py      # 环境变量配置
 ├── scripts/
-│   └ run_e2e.py       # 52 项端到端核验（含两次真实重启）
+│   ├── run_e2e.py                  # 52 项端到端核验（含两次真实重启）
+│   └── run_concurrency_checks.py   # 37 项换题交答竞争 / 查分快照专项
 ├── tests/
 │   └ support_app.py   # 仅 E2E 使用的自退出 ASGI 包装
 ├── Dockerfile
@@ -225,10 +253,14 @@ python scripts/run_e2e.py
 
 ## 七、尚未完成 / 已知限制
 
-- **本开发沙箱内没有 Docker daemon 也没有 root/sudo**，因此 `docker compose up --build`
-  没能在这台机器上实际执行；已做的验证是：Compose YAML 通过解析/字段校验、
-  Dockerfile 采用标准 `python:3.11-slim` + 锁定依赖，并用等价的本地 uvicorn 进程
-  （含真实重启）完成全部业务实测。在装有 Docker 的机器上应可直接 `docker compose up --build`。
+- **本开发沙箱内没有 Docker daemon 也没有 root/sudo**（无 `/var/run/docker.sock`、
+  无 `newuidmap/rootlesskit`），因此 `docker compose up --build` 没能在这台机器上
+  实际执行；已做的验证是：Compose YAML 通过解析/字段校验、Dockerfile 采用标准
+  `python:3.11-slim` + 锁定依赖，并用等价的本地 uvicorn 进程（含真实重启）、
+  `fastapi.testclient.TestClient` 多线程混战与新增的
+  `scripts/run_concurrency_checks.py`（真实 uvicorn HTTP 并发）完成全部业务与
+  并发实测。在装有 Docker 的机器上应可直接 `docker compose up --build`，随后打开
+  <http://localhost:8000/docs>。
 - 老师端接口没有鉴权（随堂测内网工具定位）；如需公网使用，应加登录/Token 与 CORS 策略。
 - 列表接口未加分页；SQLite 单文件适合一个班/年级规模，更高并发可换 Postgres（SQL 基本通用）。
 - 截止判定依赖服务器时钟；未做“宽限提交秒数”等策略，当前语义为截止时刻（含）前可交。

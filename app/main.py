@@ -218,8 +218,7 @@ def submit(payload: SubmissionIn, conn: Conn = Depends(get_conn)) -> dict:
 def student_score(
     student_id: str, slot: int | None = None, conn: Conn = Depends(get_conn)
 ) -> dict:
-    resolved = service.resolve_slot(conn, slot)
-    return service.build_score(conn, student_id, resolved)
+    return service.get_student_score(conn, student_id, slot)
 
 
 @app.get(

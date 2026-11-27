@@ -14,6 +14,8 @@ import json
 import random
 import secrets
 import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import HTTPException
@@ -51,6 +53,34 @@ def _error(status: int, code: str, message: str, **extra: Any) -> None:
     detail: dict[str, Any] = {"code": code, "message": message}
     detail.update(extra)
     raise HTTPException(status_code=status, detail=detail)
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection):
+    """整份查分共用的“同一已提交状态 + 同一截止判定时刻”。
+
+    * 显式开启 DEFERRED 读事务：第一条 SELECT 后即在 SQLite/WAL 上固定
+      读快照，随后的原分、现版补题、作答、旧答、统计全部来自这同一个
+      已提交状态，不会查到查询途中别人新提交的版本/答案/改分（杜绝串版）。
+    * 进入时只取一次 ``utcnow()`` 并由调用方一直透传，整份结果（含全班
+      每一个学生）按同一时刻判断截止，不会在截止点两侧给出混合状态。
+    * WAL 模式下读事务不阻塞写：查分期间老师换题、学生交答、原分录入
+      都可以正常落库。
+    * 若调用方连接上已经有打开的事务（例如外层统一管理事务的测试夹具），
+      则不重复 ``BEGIN/COMMIT``，直接共用外层快照，仅统一判定时刻。
+    """
+    if conn.in_transaction:
+        yield utcnow()
+        return
+
+    conn.execute("BEGIN DEFERRED")
+    now = utcnow()
+    try:
+        yield now
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def upsert_student(
@@ -168,34 +198,46 @@ def create_makeup_version(
             f"correct_index={payload.correct_index} 超出选项数量 {len(payload.options)}",
         )
 
-    row = conn.execute(
-        "SELECT COALESCE(MAX(version), 0) + 1 AS next_version FROM makeup_versions WHERE slot=?",
-        (payload.slot,),
-    ).fetchone()
-    next_version = row["next_version"]
-
     options = [{"id": i, "text": text} for i, text in enumerate(payload.options)]
-    now = iso(utcnow())
-    cur = conn.execute(
-        """
-        INSERT INTO makeup_versions
-            (slot, version, stem, options_json, correct_option_id,
-             score, deadline, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            payload.slot,
-            next_version,
-            payload.stem,
-            json.dumps(options, ensure_ascii=False),
-            int(payload.correct_index),
-            float(payload.score),
-            iso(payload.deadline),
-            now,
-        ),
-    )
-    conn.commit()
-    return get_version_detail(conn, cur.lastrowid)  # type: ignore[arg-type]
+
+    # 与交答共用同一把 SQLite 写锁确定线性化顺序：
+    # 拿锁后再算 MAX(version)+1，避免并发换题版本号竞争，也保证
+    # “新版本落库”这个提交点与旧答插入提交点全序排列。
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # 时间戳在拿锁后取，使其与真实落库先后保持一致（避免等锁期间提前打点）
+        now = iso(utcnow())
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) + 1 AS next_version FROM makeup_versions WHERE slot=?",
+            (payload.slot,),
+        ).fetchone()
+        next_version = row["next_version"]
+
+        cur = conn.execute(
+            """
+            INSERT INTO makeup_versions
+                (slot, version, stem, options_json, correct_option_id,
+                 score, deadline, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.slot,
+                next_version,
+                payload.stem,
+                json.dumps(options, ensure_ascii=False),
+                int(payload.correct_index),
+                float(payload.score),
+                iso(payload.deadline),
+                now,
+            ),
+        )
+        new_id = cur.lastrowid
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return get_version_detail(conn, new_id)  # type: ignore[arg-type]
 
 
 def _version_row(conn: sqlite3.Connection, version_id: int) -> sqlite3.Row:
@@ -391,6 +433,70 @@ def answer_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     return d
 
 
+def _raise_superseded(
+    conn: sqlite3.Connection,
+    version: sqlite3.Row,
+    current: Optional[sqlite3.Row],
+    student_id: str,
+) -> None:
+    """旧版已被新版本替换：退回提交，并带回该生此前已留档的旧答。"""
+    archived_row = conn.execute(
+        "SELECT * FROM answers WHERE version_id=? AND student_id=?",
+        (version["id"], student_id),
+    ).fetchone()
+    _error(
+        409,
+        "VERSION_SUPERSEDED",
+        (
+            f"题位 {version['slot']} 已启用新版本 v{current['version'] if current else '?'}，"
+            f"v{version['version']} 的提交已关闭（退回）；此前收到的旧答保留留档，"
+            "请按新版重新领题作答。"
+        ),
+        submitted_version=version["version"],
+        current_version=current["version"] if current else None,
+        archived_answer=answer_dict(conn, archived_row) if archived_row else None,
+    )
+
+
+def _classify_failed_insert(
+    conn: sqlite3.Connection,
+    version: sqlite3.Row,
+    student_id: str,
+    deadline_passed: bool,
+) -> None:
+    """条件 INSERT 落了 0 行（或唯一约束冲突）后，按既定语义给出准确错误。
+
+    优先级与常规路径一致：已换版 VERSION_SUPERSEDED > 已有首份
+    ALREADY_SUBMITTED > 已过截止 DEADLINE_PASSED。
+    """
+    current = current_version(conn, version["slot"])
+    if current is None or current["id"] != version["id"]:
+        _raise_superseded(conn, version, current, student_id)
+
+    existing = conn.execute(
+        "SELECT * FROM answers WHERE version_id=? AND student_id=?",
+        (version["id"], student_id),
+    ).fetchone()
+    if existing is not None:
+        _error(
+            409,
+            "ALREADY_SUBMITTED",
+            "你在本版已有首份有效答案，系统只保留首份，后续提交不再记录。",
+            first_answer=answer_dict(conn, existing),
+        )
+
+    if deadline_passed:
+        _error(
+            409,
+            "DEADLINE_PASSED",
+            f"本版截止时间 {version['deadline']} 已过，提交未记录；该补题将计零。",
+            deadline=version["deadline"],
+        )
+
+    # 理论上不应到达：守卫未通过必属上述三种情形之一
+    _error(409, "SUBMIT_REJECTED", "提交未被记录，请刷新后重试。")
+
+
 def submit_answer(
     conn: sqlite3.Connection, claim_no: str, letter_raw: str
 ) -> dict[str, Any]:
@@ -403,24 +509,10 @@ def submit_answer(
     version = _version_row(conn, claim["version_id"])
     current = current_version(conn, version["slot"])
 
-    # 1) 新题已生效：旧版提交一律退回（已收旧答仍在 answers 表中留档）
+    # 1) 快速失败：读取时就已换版。检查与落库之间仍可能发生换版，
+    #    那一类竞态由下面“单条条件 INSERT”的原子守卫权威拦截。
     if current is None or current["id"] != version["id"]:
-        archived_row = conn.execute(
-            "SELECT * FROM answers WHERE version_id=? AND student_id=?",
-            (version["id"], claim["student_id"]),
-        ).fetchone()
-        _error(
-            409,
-            "VERSION_SUPERSEDED",
-            (
-                f"题位 {version['slot']} 已启用新版本 v{current['version'] if current else '?'}，"
-                f"v{version['version']} 的提交已关闭（退回）；此前收到的旧答保留留档，"
-                "请按新版重新领题作答。"
-            ),
-            submitted_version=version["version"],
-            current_version=current["version"] if current else None,
-            archived_answer=answer_dict(conn, archived_row) if archived_row else None,
-        )
+        _raise_superseded(conn, version, current, claim["student_id"])
 
     # 2) 字母必须在“当次发出”的范围内；无效字母不落库、不占用首份资格
     letter = letter_raw.strip().upper()
@@ -434,7 +526,7 @@ def submit_answer(
             valid_letters=[chr(ord("A") + i) for i in range(len(order))],
         )
 
-    # 3) 每人每版只记首份：已有有效答案则原样返回冲突，绝不覆盖
+    # 3) 常规首份 / 截止校验（给出友好响应；最终仍以原子 INSERT 守卫为准）
     existing = conn.execute(
         "SELECT * FROM answers WHERE version_id=? AND student_id=?",
         (version["id"], claim["student_id"]),
@@ -447,10 +539,10 @@ def submit_answer(
             first_answer=answer_dict(conn, existing),
         )
 
-    # 4) 截止时间（含截止时刻）之后不再记录
     now = utcnow()
     deadline = parse_dt(version["deadline"])
-    if now > deadline:
+    deadline_passed = now > deadline
+    if deadline_passed:
         _error(
             409,
             "DEADLINE_PASSED",
@@ -463,13 +555,36 @@ def submit_answer(
     score = _r(version["score"] if is_correct else 0.0)
     submitted_at = iso(now)
 
+    # 4) 权威落库：把“仍是现版 + 未过截止 + 本版无首份”全部放进同一条
+    #    INSERT ... SELECT ... WHERE 守卫。SQLite 单语句原子求值并在写锁内
+    #    执行，check 与 insert 之间不再有可乘之机：
+    #      * 新版本先提交 -> 守卫中的“现版 id”已变 -> 插入 0 行 -> 409 SUPERSEDED；
+    #      * 本语句先拿到写锁 -> 守卫通过并插入旧答（=换题前收下，留档），
+    #        换版事务只能等本事务提交后再发版；
+    #      * 并发重复首份 -> NOT EXISTS 失败（或 UNIQUE 约束兜底）-> ALREADY。
+    #    这里不提前 BEGIN IMMEDIATE，避免在 Python 段持有写锁与外部注入的
+    #    换版动作形成互锁。
     try:
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO answers(
                 version_id, slot, version, student_id, claim_no,
                 selected_letter, selected_option_id, is_correct, score, submitted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE
+                -- 该领题号版本必须仍是本 slot 的现版
+                ? = (
+                    SELECT mv.id FROM makeup_versions mv
+                    WHERE mv.slot = ?
+                    ORDER BY mv.version DESC LIMIT 1
+                )
+                -- 仍在截止时刻（含）之前
+                AND ? = 0
+                -- 本生本版尚无答案
+                AND NOT EXISTS (
+                    SELECT 1 FROM answers a
+                    WHERE a.version_id = ? AND a.student_id = ?
+                )
             """,
             (
                 version["id"],
@@ -482,21 +597,30 @@ def submit_answer(
                 1 if is_correct else 0,
                 score,
                 submitted_at,
+                # WHERE 守卫参数
+                version["id"],
+                version["slot"],
+                1 if deadline_passed else 0,
+                version["id"],
+                claim["student_id"],
             ),
         )
-        conn.commit()
+        inserted = cur.rowcount
+        if inserted == 1:
+            conn.commit()
+        else:
+            # 0 行：守卫未通过。回滚本语句开启的写事务后按现状分类错误。
+            conn.rollback()
+            _classify_failed_insert(
+                conn, version, claim["student_id"], deadline_passed
+            )
+    except HTTPException:
+        raise
     except sqlite3.IntegrityError:
-        # 并发下另一请求已写入首份
+        # UNIQUE(version_id, student_id) / claim_no 并发兜底
         conn.rollback()
-        existing = conn.execute(
-            "SELECT * FROM answers WHERE version_id=? AND student_id=?",
-            (version["id"], claim["student_id"]),
-        ).fetchone()
-        _error(
-            409,
-            "ALREADY_SUBMITTED",
-            "你在本版已有首份有效答案，系统只保留首份，后续提交不再记录。",
-            first_answer=answer_dict(conn, existing) if existing else None,
+        _classify_failed_insert(
+            conn, version, claim["student_id"], deadline_passed
         )
 
     row = conn.execute(
@@ -531,7 +655,10 @@ def list_answers(
 # 查分
 # --------------------------------------------------------------------------- #
 def _makeup_block(
-    conn: sqlite3.Connection, student_id: str, slot: int
+    conn: sqlite3.Connection,
+    student_id: str,
+    slot: int,
+    now: datetime,
 ) -> Optional[dict[str, Any]]:
     version = current_version(conn, slot)
     if version is None:
@@ -542,7 +669,7 @@ def _makeup_block(
         (version["id"], student_id),
     ).fetchone()
 
-    now = utcnow()
+    # 截止判定只用整份结果共享的同一个 now，杜绝逐人取时跨截止点
     deadline_passed = now > parse_dt(version["deadline"])
 
     base = {
@@ -589,7 +716,34 @@ def _makeup_block(
 
 
 def build_score(
-    conn: sqlite3.Connection, student_id: str, slot: int
+    conn: sqlite3.Connection,
+    student_id: str,
+    slot: int,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """个人查分。
+
+    单独调用且未传 ``now`` 时，自行开启一个只读一致快照并取统一时刻；
+    全班查分则在外层 :func:`read_snapshot` 中传入同一个 ``now`` 反复调用
+    :func:`_build_score`，保证整份班级结果同快照、同时刻。
+    """
+    if now is not None:
+        return _build_score(conn, student_id, slot, now)
+    with read_snapshot(conn) as snapshot_now:
+        return _build_score(conn, student_id, slot, snapshot_now)
+
+
+def get_student_score(
+    conn: sqlite3.Connection, student_id: str, slot: Optional[int]
+) -> dict[str, Any]:
+    """API 入口：slot 解析与整份个人查分放在同一个一致快照内。"""
+    with read_snapshot(conn) as now:
+        resolved_slot = resolve_slot(conn, slot)
+        return _build_score(conn, student_id, resolved_slot, now)
+
+
+def _build_score(
+    conn: sqlite3.Connection, student_id: str, slot: int, now: datetime
 ) -> dict[str, Any]:
     student = conn.execute(
         "SELECT * FROM students WHERE student_id=?", (student_id,)
@@ -609,7 +763,7 @@ def build_score(
     score_map = {r["question_no"]: r["score"] for r in score_rows}
     qnos = sorted(set(q_meta) | set(score_map))
 
-    makeup = _makeup_block(conn, student_id, slot)
+    makeup = _makeup_block(conn, student_id, slot, now)
 
     items: list[dict[str, Any]] = []
     other_sum = 0.0
@@ -674,56 +828,65 @@ def build_score(
 
 
 def class_scores(conn: sqlite3.Connection, slot: Optional[int]) -> dict[str, Any]:
-    resolved_slot = resolve_slot(conn, slot)
-    students = conn.execute(
-        "SELECT student_id FROM students ORDER BY student_id"
-    ).fetchall()
-    rows = [build_score(conn, s["student_id"], resolved_slot) for s in students]
-    summary = {
-        "slot": resolved_slot,
-        "student_count": len(rows),
-        PENDING: sum(1 for r in rows if r["makeup"] and r["makeup"]["status"] == PENDING),
-        CORRECT: sum(1 for r in rows if r["makeup"] and r["makeup"]["status"] == CORRECT),
-        WRONG: sum(1 for r in rows if r["makeup"] and r["makeup"]["status"] == WRONG),
-        ZERO: sum(1 for r in rows if r["makeup"] and r["makeup"]["status"] == ZERO),
-    }
+    # 整个班的结果共用同一个已提交快照和同一个截止判定时刻：
+    # 循环途中其他请求换版/交答/改原分提交，都不会让这份结果串版。
+    with read_snapshot(conn) as now:
+        resolved_slot = resolve_slot(conn, slot)
+        students = conn.execute(
+            "SELECT student_id FROM students ORDER BY student_id"
+        ).fetchall()
+        rows = [
+            _build_score(conn, s["student_id"], resolved_slot, now)
+            for s in students
+        ]
+        summary = {
+            "slot": resolved_slot,
+            "student_count": len(rows),
+            PENDING: sum(1 for r in rows if r["makeup"] and r["makeup"]["status"] == PENDING),
+            CORRECT: sum(1 for r in rows if r["makeup"] and r["makeup"]["status"] == CORRECT),
+            WRONG: sum(1 for r in rows if r["makeup"] and r["makeup"]["status"] == WRONG),
+            ZERO: sum(1 for r in rows if r["makeup"] and r["makeup"]["status"] == ZERO),
+        }
     return {"summary": summary, "students": rows}
 
 
 def student_archive(
     conn: sqlite3.Connection, student_id: str, slot: Optional[int]
 ) -> dict[str, Any]:
-    student = conn.execute(
-        "SELECT * FROM students WHERE student_id=?", (student_id,)
-    ).fetchone()
-    if student is None:
-        _error(404, "STUDENT_NOT_FOUND", f"学号 {student_id} 不在名册中")
-    resolved_slot = resolve_slot(conn, slot)
-    versions = conn.execute(
-        "SELECT * FROM makeup_versions WHERE slot=? ORDER BY version DESC",
-        (resolved_slot,),
-    ).fetchall()
-
-    out_versions = []
-    for v in versions:
-        vd = version_dict(v, teacher=False)
-        ans = conn.execute(
-            "SELECT * FROM answers WHERE version_id=? AND student_id=?",
-            (v["id"], student_id),
+    # 档案内各版本的 is_current / 作答 / 领题也取自同一快照，
+    # 避免生成响应途中恰好换题造成自相矛盾。
+    with read_snapshot(conn):
+        student = conn.execute(
+            "SELECT * FROM students WHERE student_id=?", (student_id,)
         ).fetchone()
-        claims = conn.execute(
-            "SELECT claim_no, issued_at FROM claims WHERE version_id=? AND student_id=? ORDER BY issued_at",
-            (v["id"], student_id),
+        if student is None:
+            _error(404, "STUDENT_NOT_FOUND", f"学号 {student_id} 不在名册中")
+        resolved_slot = resolve_slot(conn, slot)
+        versions = conn.execute(
+            "SELECT * FROM makeup_versions WHERE slot=? ORDER BY version DESC",
+            (resolved_slot,),
         ).fetchall()
-        cur = current_version(conn, resolved_slot)
-        vd["is_current"] = cur is not None and cur["id"] == v["id"]
-        vd["answer"] = answer_dict(conn, ans) if ans else None
-        vd["claims"] = [_dict(c) for c in claims]
-        out_versions.append(vd)
 
-    return {
-        "student_id": student_id,
-        "name": student["name"],
-        "slot": resolved_slot,
-        "versions": out_versions,
-    }
+        out_versions = []
+        for v in versions:
+            vd = version_dict(v, teacher=False)
+            ans = conn.execute(
+                "SELECT * FROM answers WHERE version_id=? AND student_id=?",
+                (v["id"], student_id),
+            ).fetchone()
+            claims = conn.execute(
+                "SELECT claim_no, issued_at FROM claims WHERE version_id=? AND student_id=? ORDER BY issued_at",
+                (v["id"], student_id),
+            ).fetchall()
+            cur = current_version(conn, resolved_slot)
+            vd["is_current"] = cur is not None and cur["id"] == v["id"]
+            vd["answer"] = answer_dict(conn, ans) if ans else None
+            vd["claims"] = [_dict(c) for c in claims]
+            out_versions.append(vd)
+
+        return {
+            "student_id": student_id,
+            "name": student["name"],
+            "slot": resolved_slot,
+            "versions": out_versions,
+        }
